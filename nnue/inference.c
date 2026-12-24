@@ -23,7 +23,19 @@
 #define _GNU_SOURCE
 #include "inference.h"
 #include "bitboard.h"
+#if defined(__x86_64__) || defined(__i386__)
+#define RV_HAVE_X86_SIMD 1
 #include <immintrin.h>
+#else
+#define RV_HAVE_X86_SIMD 0
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define RV_HAVE_ARM_NEON 1
+#include <arm_neon.h>
+#else
+#define RV_HAVE_ARM_NEON 0
+#endif
 #include <assert.h>
 #include <stdlib.h>
 #include <math.h>
@@ -216,12 +228,15 @@ static void aux_rows_scalar(int16_t *dst, const int16_t *src, const RowOps *o) {
     for (int r = 0; r < o->nsub; r++) for (int j = 0; j < WIDTH; j++) dst[j] = wrap(dst[j] - aw[(size_t)o->sub[r] * WIDTH + j]);
 }
 
+#if RV_HAVE_X86_SIMD
 /* Pull the next tile of every touched row toward the core while summing the current one. */
 static inline void prefetch_rows(const char *base, size_t rowbytes, const RowOps *o, size_t off, size_t span) {
     for (int r = 0; r < o->nadd; r++) { const char *q = base + (size_t)o->add[r] * rowbytes + off; for (size_t k = 0; k < span; k += 64) __builtin_prefetch(q + k, 0, 3); }
     for (int r = 0; r < o->nsub; r++) { const char *q = base + (size_t)o->sub[r] * rowbytes + off; for (size_t k = 0; k < span; k += 64) __builtin_prefetch(q + k, 0, 3); }
 }
+#endif /* RV_HAVE_X86_SIMD */
 
+#if RV_HAVE_X86_SIMD
 __attribute__((target("avx2")))
 static void psqt_rows_avx2(int16_t *dst, const int16_t *src, const RowOps *o) {
     /* Ordinary moves and captures need only one added row. */
@@ -353,16 +368,57 @@ static void aux_rows_avx512(int16_t *dst, const int16_t *src, const RowOps *o) {
     }
 }
 
+#endif /* RV_HAVE_X86_SIMD */
+
+#if RV_HAVE_ARM_NEON
+static void psqt_rows_neon(int16_t *dst, const int16_t *src, const RowOps *o) {
+    for (int j = 0; j < WIDTH; j += 8) {
+        int16x8_t v = vld1q_s16(src + j);
+        for (int r = 0; r < o->nadd; r++) {
+            const int16_t *row = pw + (size_t)o->add[r] * WIDTH + j;
+            v = vaddq_s16(v, vld1q_s16(row));
+        }
+        for (int r = 0; r < o->nsub; r++) {
+            const int16_t *row = pw + (size_t)o->sub[r] * WIDTH + j;
+            v = vsubq_s16(v, vld1q_s16(row));
+        }
+        vst1q_s16(dst + j, v);
+    }
+}
+
+static void aux_rows_neon(int16_t *dst, const int16_t *src, const RowOps *o) {
+    for (int j = 0; j < WIDTH; j += 8) {
+        int16x8_t v = vld1q_s16(src + j);
+        for (int r = 0; r < o->nadd; r++) {
+            const int8_t *row = aw + (size_t)o->add[r] * WIDTH + j;
+            v = vaddq_s16(v, vmovl_s8(vld1_s8(row)));
+        }
+        for (int r = 0; r < o->nsub; r++) {
+            const int8_t *row = aw + (size_t)o->sub[r] * WIDTH + j;
+            v = vsubq_s16(v, vmovl_s8(vld1_s8(row)));
+        }
+        vst1q_s16(dst + j, v);
+    }
+}
+#endif /* RV_HAVE_ARM_NEON */
+
 static void (*psqt_rows)(int16_t *, const int16_t *, const RowOps *) = psqt_rows_scalar;
 static void (*aux_rows)(int16_t *, const int16_t *, const RowOps *) = aux_rows_scalar;
 
 static uint64_t square_diff(const uint8_t *x, const uint8_t *y) {
+#if RV_HAVE_X86_SIMD
     uint64_t m = 0;
     for (int i = 0; i < 4; i++) {
         __m128i e = _mm_cmpeq_epi8(_mm_loadu_si128((const void *)(x + i * 16)), _mm_loadu_si128((const void *)(y + i * 16)));
         m |= (uint64_t)(~(unsigned)_mm_movemask_epi8(e) & 0xffffu) << (i * 16);
     }
     return m;
+#else
+    uint64_t m = 0;
+    for (int i = 0; i < 64; i++)
+        if (x[i] != y[i]) m |= UINT64_C(1) << i;
+    return m;
+#endif
 }
 
 /* Piece-square accumulator from scratch (verification and fresh frames). */
@@ -500,6 +556,7 @@ static int finish_scalar(const int32_t *s, int bucket) {
 }
 
 /* Eight-lane float head; the FMA order matches finish_scalar exactly. */
+#if RV_HAVE_X86_SIMD
 __attribute__((target("avx2,fma")))
 static int finish_avx2(const int32_t *s, int bucket) {
     _Alignas(64) float x[32], h[32];
@@ -532,6 +589,8 @@ static int finish_avx2(const int32_t *s, int bucket) {
     return (int)((_mm_cvtss_f32(t) + b3[bucket]) * 240.0f);
 }
 
+#endif /* RV_HAVE_X86_SIMD */
+
 static inline int output_bucket(const Board *b) { return (popcount(b->occ_all) - 2) / 4; }
 
 /* Pairwise CReLU product of the summed accumulators, stm half first. */
@@ -546,6 +605,30 @@ static void activate_scalar(const Frame *f, const Board *b, uint8_t *x) {
     }
 }
 
+#if RV_HAVE_ARM_NEON
+static void activate_neon(const Frame *f, const Board *b, uint8_t *x) {
+    const int16x8_t zero = vdupq_n_s16(0);
+    const int16x8_t cap = vdupq_n_s16(255);
+    for (int p = 0; p < 2; p++) {
+        int side = b->side ^ p;
+        const int16_t *ps = f->psqt[side], *th = f->thr[side];
+        for (int i = 0; i < HALF; i += 8) {
+            int16x8_t l = vaddq_s16(vld1q_s16(ps + i), vld1q_s16(th + i));
+            int16x8_t r = vaddq_s16(vld1q_s16(ps + i + HALF), vld1q_s16(th + i + HALF));
+            l = vminq_s16(vmaxq_s16(l, zero), cap);
+            r = vminq_s16(vmaxq_s16(r, zero), cap);
+            int32x4_t lo = vshrq_n_s32(vmull_s16(vget_low_s16(l), vget_low_s16(r)), 9);
+            int32x4_t hi = vshrq_n_s32(vmull_s16(vget_high_s16(l), vget_high_s16(r)), 9);
+            int32_t tmp[8];
+            vst1q_s32(tmp, lo);
+            vst1q_s32(tmp + 4, hi);
+            for (int k = 0; k < 8; k++) x[p * HALF + i + k] = (uint8_t)tmp[k];
+        }
+    }
+}
+#endif /* RV_HAVE_ARM_NEON */
+
+#if RV_HAVE_X86_SIMD
 __attribute__((target("avx2")))
 static void activate_avx2(const Frame *f, const Board *b, uint8_t *x) {
     const __m256i zero = _mm256_setzero_si256(), cap = _mm256_set1_epi16(255);
@@ -568,6 +651,8 @@ static void activate_avx2(const Frame *f, const Board *b, uint8_t *x) {
     }
 }
 
+#endif /* RV_HAVE_X86_SIMD */
+
 static int forward_scalar(const Frame *f, const Board *b) {
     uint8_t x[WIDTH];
     activate_scalar(f, b, x);
@@ -579,6 +664,91 @@ static int forward_scalar(const Frame *f, const Board *b) {
 }
 
 /* Indices of the 4-byte input groups with any nonzero byte, ascending. */
+#if !RV_HAVE_X86_SIMD
+static int nonzero_groups_scalar(const uint8_t *x, uint16_t *idx) {
+    int n = 0;
+    for (int g = 0; g < 256; g++)
+        if (x[g * 4] | x[g * 4 + 1] | x[g * 4 + 2] | x[g * 4 + 3])
+            idx[n++] = (uint16_t)g;
+    return n;
+}
+#endif
+
+#if RV_HAVE_ARM_NEON
+/* Four input bytes are repeated across four output channels.  These NEON
+ * products preserve the unsigned-activation x signed-weight arithmetic used
+ * by the scalar reference, including activation values above 127. */
+static inline int32x4_t dot4_neon(uint32_t bits, const int8_t *weights) {
+    uint8x16_t in = vreinterpretq_u8_u32(vdupq_n_u32(bits));
+    int8x16_t w = vld1q_s8(weights);
+    int16x8_t a0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(in)));
+    int16x8_t a1 = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(in)));
+    int16x8_t w0 = vmovl_s8(vget_low_s8(w));
+    int16x8_t w1 = vmovl_s8(vget_high_s8(w));
+    int32x4_t p0 = vmull_s16(vget_low_s16(a0), vget_low_s16(w0));
+    int32x4_t p1 = vmull_s16(vget_high_s16(a0), vget_high_s16(w0));
+    int32x4_t p2 = vmull_s16(vget_low_s16(a1), vget_low_s16(w1));
+    int32x4_t p3 = vmull_s16(vget_high_s16(a1), vget_high_s16(w1));
+    int32x4_t pair01 = vpaddq_s32(p0, p1);
+    int32x4_t pair23 = vpaddq_s32(p2, p3);
+    int32x2_t out01 = vpadd_s32(vget_low_s32(pair01), vget_high_s32(pair01));
+    int32x2_t out23 = vpadd_s32(vget_low_s32(pair23), vget_high_s32(pair23));
+    return vcombine_s32(out01, out23);
+}
+
+#if defined(__ARM_FEATURE_DOTPROD)
+__attribute__((unused))
+#endif
+static int forward_neon(const Frame *f, const Board *b) {
+    _Alignas(16) uint8_t x[WIDTH];
+    activate_neon(f, b, x);
+    int bucket = output_bucket(b);
+    int32x4_t accum[8];
+    for (int j = 0; j < 8; j++) accum[j] = vdupq_n_s32(0);
+    uint16_t idx[256];
+    int ng = nonzero_groups_scalar(x, idx);
+    for (int gi = 0; gi < ng; gi++) {
+        int g = idx[gi];
+        uint32_t bits;
+        memcpy(&bits, x + g * 4, sizeof bits);
+        for (int j = 0; j < 8; j++)
+            accum[j] = vaddq_s32(accum[j], dot4_neon(bits, w1[bucket] + g * 128 + j * 16));
+    }
+    _Alignas(16) int32_t sums[32];
+    for (int j = 0; j < 8; j++) vst1q_s32(sums + j * 4, accum[j]);
+    return finish_scalar(sums, bucket);
+}
+
+#if defined(__ARM_FEATURE_DOTPROD)
+static int forward_dotprod(const Frame *f, const Board *b) {
+    _Alignas(16) uint8_t x[WIDTH];
+    activate_neon(f, b, x);
+    int bucket = output_bucket(b);
+    int32x4_t accum[8];
+    for (int j = 0; j < 8; j++) accum[j] = vdupq_n_s32(0);
+    uint16_t idx[256];
+    int ng = nonzero_groups_scalar(x, idx);
+    for (int gi = 0; gi < ng; gi++) {
+        int g = idx[gi];
+        uint32_t bits;
+        memcpy(&bits, x + g * 4, sizeof bits);
+        uint8x16_t input_u8 = vreinterpretq_u8_u32(vdupq_n_u32(bits));
+        /* activate_neon() returns (a*b)>>9 with a,b capped at 255, so every
+         * input byte is in 0..126 and is valid as a signed SDOT operand. */
+        int8x16_t input_s8 = vreinterpretq_s8_u8(input_u8);
+        for (int j = 0; j < 8; j++) {
+            int8x16_t weights = vld1q_s8(w1[bucket] + g * 128 + j * 16);
+            accum[j] = vdotq_s32(accum[j], input_s8, weights);
+        }
+    }
+    _Alignas(16) int32_t sums[32];
+    for (int j = 0; j < 8; j++) vst1q_s32(sums + j * 4, accum[j]);
+    return finish_scalar(sums, bucket);
+}
+#endif /* __ARM_FEATURE_DOTPROD */
+#endif /* RV_HAVE_ARM_NEON */
+
+#if RV_HAVE_X86_SIMD
 __attribute__((target("avx2")))
 static inline int nonzero_groups(const uint8_t *x, uint16_t *idx) {
     const __m256i zero = _mm256_setzero_si256();
@@ -677,6 +847,8 @@ static int forward_vnni(const Frame *f, const Board *b) {
     return finish_avx2(sums, bucket);
 }
 
+#endif /* RV_HAVE_X86_SIMD */
+
 static int (*forward)(const Frame *, const Board *) = forward_scalar;
 
 /* ---- loading ---- */
@@ -702,7 +874,7 @@ bool net_load(const unsigned char *bytes, size_t count) {
     size_t size = (count + page - 1) & ~(page - 1);
     unsigned char *fresh = rv_aligned_alloc(page, size);
     if (!fresh) return false;
-#ifdef __linux__
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
     madvise(fresh, size, MADV_HUGEPAGE);   /* the weights are read at random: avoid TLB misses */
 #endif
     /* Feature columns are stored in neuron_order: column j holds neuron order[j]. */
@@ -744,6 +916,7 @@ bool net_load(const unsigned char *bytes, size_t count) {
     aux_rows = aux_rows_scalar;
     forward = forward_scalar;
     net_tier = "scalar";
+#if RV_HAVE_X86_SIMD
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
         psqt_rows = psqt_rows_avx2;
         aux_rows = aux_rows_avx2;
@@ -760,6 +933,17 @@ bool net_load(const unsigned char *bytes, size_t count) {
         net_tier = "avx512";
         if (__builtin_cpu_supports("avx512vnni")) { forward = forward_vnni; net_tier = "avx512-vnni"; }
     }
+#elif RV_HAVE_ARM_NEON
+    psqt_rows = psqt_rows_neon;
+    aux_rows = aux_rows_neon;
+#if defined(__ARM_FEATURE_DOTPROD)
+    forward = forward_dotprod;
+    net_tier = "neon-dotprod";
+#else
+    forward = forward_neon;
+    net_tier = "neon";
+#endif
+#endif
     network_generation++;
     for (int i = 0; i < FRAMES; i++) { frames[i].ready = false; frame_source[i] = i; }
     return true;

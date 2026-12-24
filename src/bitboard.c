@@ -65,6 +65,7 @@ Bitboard queen_attacks(int sq, Bitboard occ) {
     return rook_attacks(sq, occ) | bishop_attacks(sq, occ);
 }
 
+#ifdef USE_PEXT
 static Bitboard compute_rook_mask(int sq) {
     Bitboard m = 0; int r = sq >> 3, f = sq & 7;
     for (int rr = r+1; rr <= 6; rr++) m |= 1ULL << (rr*8+f);
@@ -81,6 +82,7 @@ static Bitboard compute_bishop_mask(int sq) {
     for (int rr = r-1, ff = f-1; rr >= 1 && ff >= 1; rr--, ff--) m |= 1ULL << (rr*8+ff);
     return m;
 }
+#endif /* USE_PEXT */
 
 void init_bitboards(void) {
     for (int sq = 0; sq < 64; sq++) {

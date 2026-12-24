@@ -105,6 +105,15 @@ static inline void *rv_aligned_alloc(size_t align, size_t size) {
     return _aligned_malloc((size + align - 1) / align * align, align);
 }
 static inline void rv_aligned_free(void *p) { _aligned_free(p); }
+#elif defined(__ANDROID__)
+/* aligned_alloc() is not available on every Android API level supported by
+ * this build. posix_memalign() is available on API 17+ and accepts the same
+ * power-of-two alignments used by the transposition table and NNUE weights. */
+static inline void *rv_aligned_alloc(size_t align, size_t size) {
+    void *p = NULL;
+    return posix_memalign(&p, align, size) == 0 ? p : NULL;
+}
+static inline void rv_aligned_free(void *p) { free(p); }
 #else
 static inline void *rv_aligned_alloc(size_t align, size_t size) {
     return aligned_alloc(align, (size + align - 1) / align * align);

@@ -57,7 +57,7 @@ bool tt_alloc(int mb) {
         fprintf(stderr, "info string TT allocation failed\n");
         exit(1);
     }
-#ifdef __linux__
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
     madvise(fresh, count * sizeof(TTBucket), MADV_HUGEPAGE);
 #endif
     rv_aligned_free(table);

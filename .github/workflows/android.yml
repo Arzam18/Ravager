@@ -1,0 +1,215 @@
+name: Build Ravager Android ARM64 (NEON + DotProd)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'nnue/**'
+      - 'nets/**'
+      - 'tests/**'
+      - 'Makefile'
+      - '.github/workflows/android.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'nnue/**'
+      - 'nets/**'
+      - 'tests/**'
+      - 'Makefile'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ravager-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-regression:
+    name: Host regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source and NNUE network
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify the embedded NNUE network
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET=nets/Ravager_NET.nnue
+          if [[ ! -f "$NET" ]]; then
+            echo "::error::Missing $NET. Keep the developer's matching Ravager NNUE in your fork (Git LFS is enabled)."
+            exit 1
+          fi
+          size=$(stat -c%s "$NET")
+          if [[ "$size" != "89315360" ]]; then
+            echo "::error::Unexpected $NET size: $size bytes; expected 89315360 bytes."
+            exit 1
+          fi
+
+      - name: Run deterministic host regressions
+        run: |
+          set -euo pipefail
+          make clean
+          make -j2 test
+          make -j2 ravager
+          ./ravager bench 8
+          printf 'uci\nisready\nquit\n' | ./ravager > uci-smoke.log
+          grep -q '^uciok$' uci-smoke.log
+          grep -q '^readyok$' uci-smoke.log
+
+  arm64-kernel-regression:
+    name: AArch64 NEON / DotProd kernel equivalence
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out source and NNUE network
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install AArch64 compiler and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+
+      - name: Verify the embedded NNUE network
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET=nets/Ravager_NET.nnue
+          if [[ ! -f "$NET" ]]; then
+            echo "::error::Missing $NET. Keep the developer's matching Ravager NNUE in your fork (Git LFS is enabled)."
+            exit 1
+          fi
+          size=$(stat -c%s "$NET")
+          if [[ "$size" != "89315360" ]]; then
+            echo "::error::Unexpected $NET size: $size bytes; expected 89315360 bytes."
+            exit 1
+          fi
+
+      - name: Run NEON and DotProd regressions under QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in neon dotprod; do
+            make clean
+            if [[ "$variant" == neon ]]; then
+              arch='-march=armv8-a+simd -mtune=generic'
+            else
+              arch='-march=armv8.2-a+dotprod -mtune=generic'
+            fi
+            echo "Testing AArch64 $variant: $arch"
+            make -j2 CC=aarch64-linux-gnu-gcc ARCH_FLAGS="$arch" tests/nnue-test
+            qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu ./tests/nnue-test
+          done
+
+  android-build:
+    name: Android ARM64 API 24 build
+    runs-on: ubuntu-latest
+    needs: [host-regression, arm64-kernel-regression]
+    timeout-minutes: 45
+    steps:
+      - name: Check out source and NNUE network
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify the embedded NNUE network
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET=nets/Ravager_NET.nnue
+          if [[ ! -f "$NET" ]]; then
+            echo "::error::Missing $NET. Keep the developer's matching Ravager NNUE in your fork (Git LFS is enabled)."
+            exit 1
+          fi
+          size=$(stat -c%s "$NET")
+          if [[ "$size" != "89315360" ]]; then
+            echo "::error::Unexpected $NET size: $size bytes; expected 89315360 bytes."
+            exit 1
+          fi
+
+      - name: Install Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+          curl --fail --location --retry 3 --retry-delay 5 \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip \
+            --output "$archive"
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Build Android ARM64 NEON and DotProd executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$TOOLCHAIN/aarch64-linux-android24-clang"
+          STRIP="$TOOLCHAIN/llvm-strip"
+          READELF="$TOOLCHAIN/llvm-readelf"
+          COMMON_CFLAGS='-O3 -std=c11 -fPIE -fno-strict-aliasing'
+          COMMON_LDFLAGS='-pie -Wl,-z,max-page-size=16384'
+
+          build_variant() {
+            local name="$1"
+            local arch="$2"
+            local out="dist/$name"
+            mkdir -p "$out"
+            make clean
+            echo "Building $name with $arch"
+            make -j"$(nproc)" \
+              CC="$CC" \
+              ARCH_FLAGS="$arch" \
+              CFLAGS="$COMMON_CFLAGS" \
+              LDFLAGS="$COMMON_LDFLAGS" \
+              ravager
+
+            "$STRIP" --strip-unneeded ravager
+            local binary="$out/ravager-android-arm64-$name"
+            cp ravager "$binary"
+            cp LICENSE "$out/LICENSE"
+            cp README.md "$out/UPSTREAM-README.md"
+
+            "$READELF" -h "$binary" | grep -q 'AArch64'
+            "$READELF" -l "$binary" | grep -q '/system/bin/linker64'
+            local size
+            size=$(stat -c%s "$binary")
+            if (( size < 89315360 )); then
+              echo "::error::NNUE does not appear to be embedded in $binary ($size bytes)."
+              exit 1
+            fi
+            (
+              cd "$out"
+              sha256sum "$(basename "$binary")" > SHA256SUMS
+            )
+            echo "$name: $size bytes"
+            file "$binary"
+          }
+
+          build_variant neon '-march=armv8-a+simd -mtune=generic'
+          build_variant dotprod '-march=armv8.2-a+dotprod -mtune=generic'
+
+      - name: Upload ARM64 NEON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ravager-android-arm64-neon-api24
+          path: dist/neon/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload ARM64 DotProd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ravager-android-arm64-dotprod-api24
+          path: dist/dotprod/
+          if-no-files-found: error
+          compression-level: 0

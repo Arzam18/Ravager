@@ -15,6 +15,7 @@ static void test_rows(void) {
             for (int aux = 0; aux < 2; aux++) {
                 void (*scalar)(int16_t *, const int16_t *, const RowOps *) = aux ? aux_rows_scalar : psqt_rows_scalar;
                 scalar(expected, src, &o);
+#if RV_HAVE_X86_SIMD
                 for (int tier = 0; tier < 2; tier++) {
                     if (!__builtin_cpu_supports("avx2")) continue;
                     if (tier && !(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw"))) continue;
@@ -27,6 +28,14 @@ static void test_rows(void) {
                     kernel(actual, actual, &o);
                     assert(!memcmp(actual, expected, sizeof actual));
                 }
+#elif RV_HAVE_ARM_NEON
+                void (*kernel)(int16_t *, const int16_t *, const RowOps *) = aux ? aux_rows_neon : psqt_rows_neon;
+                kernel(actual, src, &o);
+                assert(!memcmp(actual, expected, sizeof actual));
+                memcpy(actual, src, sizeof actual);
+                kernel(actual, actual, &o);
+                assert(!memcmp(actual, expected, sizeof actual));
+#endif
             }
         }
 }
@@ -75,6 +84,7 @@ static void verify(Board *b) {
     assert(net_eval(b, false) == score);
     assert(net_eval(b, false) == score);  /* Repeated reads use the cached head. */
     assert(net_eval(b, true) == score);
+#if RV_HAVE_X86_SIMD
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
         assert(forward_avx2(f, b) == score);
     if (__builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
@@ -82,6 +92,14 @@ static void verify(Board *b) {
     if (__builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma"))
         assert(forward_vnni(f, b) == score);
+#elif RV_HAVE_ARM_NEON
+#if defined(__ARM_FEATURE_DOTPROD)
+    assert(forward_neon(f, b) == score);
+    assert(forward_dotprod(f, b) == score);
+#else
+    assert(forward_neon(f, b) == score);
+#endif
+#endif
     checked++;
 }
 
@@ -109,14 +127,21 @@ static void visit(Board *b, int depth) {
 }
 
 static void test_groups(void) {
+#if RV_HAVE_X86_SIMD
     if (!__builtin_cpu_supports("avx2")) return;
+#endif
     _Alignas(32) uint8_t x[WIDTH];
     uint16_t idx[256];
     for (unsigned mask = 0; mask < 256; mask++) {
         memset(x, 0, sizeof x);
         for (int g = 0; g < 256; g++)
             if (mask & (1u << (g % 8))) x[g * 4 + g % 4] = 127;
-        int n = nonzero_groups(x, idx), expected = 0;
+#if RV_HAVE_X86_SIMD
+        int n = nonzero_groups(x, idx);
+#else
+        int n = nonzero_groups_scalar(x, idx);
+#endif
+        int expected = 0;
         for (int g = 0; g < 256; g++)
             if (mask & (1u << (g % 8))) assert(idx[expected++] == g);
         assert(n == expected);

@@ -1,0 +1,35 @@
+Ravager Android ARM64 port overlay
+==================================
+
+Apply this overlay at the root of the existing Ravager repository. It adds
+.github/workflows/android.yml and replaces the listed source/test files.
+Do not remove or replace the network already in your fork:
+  nets/Ravager_NET.nnue
+
+The workflow expects that exact upstream network file to be present or pulled
+from Git LFS, with a size of 89,315,360 bytes.
+
+Artifacts produced by GitHub Actions:
+  1. ravager-android-arm64-neon-api24
+     Standard ARM64 Android build using the NEON backend. This is the baseline
+     choice for ARM64 Android devices.
+  2. ravager-android-arm64-dotprod-api24
+     ARMv8.2-A + DotProd build using SDOT. Use only on a CPU that supports
+     ARM DotProd; it is not the general ARM64 fallback.
+
+The engine's search, move generation, evaluation data layout, NNUE format,
+and embedded network are preserved. The changes add ARM NNUE kernels and
+Android API 24 allocator/madvise compatibility. The Android executable uses
+Android's system Bionic libraries; it does not require libc++_shared.so.
+
+Validation completed locally:
+  - Host test suite passed using a temporary synthetic NNUE generated only
+    for testing (not included in these files).
+  - 18,028 NNUE incremental/fresh/kernel comparisons passed on the host.
+  - NEON and DotProd inference and test translation units compiled to
+    AArch64 objects with Clang 17.
+  - Workflow YAML parsed and all embedded Bash scripts passed bash -n.
+
+Not yet validated locally:
+  - A real Android NDK build and actual Android device execution. GitHub
+    Actions performs the Android build and QEMU AArch64 kernel regressions.
